@@ -105,6 +105,16 @@ Run on multiple machines:
         "https://pytorch.org/docs/stable/distributed.html for details.",
     )
     parser.add_argument(
+        "--checkpoint",
+        help="The checkpoint weights to replace the WEIGHTS in cfg. If not specified, it will use the WEIGHTS in cfg.",
+        default=None
+    )
+    parser.add_argument(
+        "--dataset_root",
+        help="The root folder for the datasets.",
+        default=None
+    )
+    parser.add_argument(
         "opts",
         help="Modify config options by adding 'KEY VALUE' pairs at the end of the command. "
         "See config references at "

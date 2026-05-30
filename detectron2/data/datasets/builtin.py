@@ -48,6 +48,22 @@ _PREDEFINED_SPLITS_COCO["coco"] = {
     "coco_2017_val_100": ("coco/val2017", "coco/annotations/instances_val2017_100.json"),
 }
 
+# Custom COCO-format dataset. Keep metadata empty so classes come from JSON.
+_PREDEFINED_SPLITS_COCO["kidneystone"] = {
+    "KidneyStone_train": (
+        "KIDNEY_STONE/coco_format/train",
+        "KIDNEY_STONE/coco_format/annotations/instances_train.json",
+    ),
+    "KidneyStone_val": (
+        "KIDNEY_STONE/coco_format/val",
+        "KIDNEY_STONE/coco_format/annotations/instances_val.json",
+    ),
+    "KidneyStone_test": (
+        "KIDNEY_STONE/coco_format/test",
+        "KIDNEY_STONE/coco_format/annotations/instances_test.json",
+    ),
+}
+
 _PREDEFINED_SPLITS_COCO["coco_person"] = {
     "keypoints_coco_2014_train": (
         "coco/train2014",
@@ -106,10 +122,11 @@ _PREDEFINED_SPLITS_COCO_PANOPTIC = {
 def register_all_coco(root):
     for dataset_name, splits_per_dataset in _PREDEFINED_SPLITS_COCO.items():
         for key, (image_root, json_file) in splits_per_dataset.items():
+            metadata = _get_builtin_metadata(dataset_name) if dataset_name == "coco" else {}
             # Assume pre-defined datasets live in `./datasets`.
             register_coco_instances(
                 key,
-                _get_builtin_metadata(dataset_name),
+                metadata,
                 os.path.join(root, json_file) if "://" not in json_file else json_file,
                 os.path.join(root, image_root),
             )
