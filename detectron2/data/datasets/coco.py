@@ -373,9 +373,9 @@ def convert_to_coco_dict(dataset_name):
                 # Computing areas using bounding boxes
                 if to_bbox_mode == BoxMode.XYWH_ABS:
                     bbox_xy = BoxMode.convert(bbox, to_bbox_mode, BoxMode.XYXY_ABS)
-                    area = Boxes([bbox_xy]).area()[0].item()
+                    area = Boxes(np.asarray([bbox_xy], dtype=np.float32)).area()[0].item()
                 else:
-                    area = RotatedBoxes([bbox]).area()[0].item()
+                    area = RotatedBoxes(np.asarray([bbox], dtype=np.float32)).area()[0].item()
 
             if "keypoints" in annotation:
                 keypoints = annotation["keypoints"]  # list[int]

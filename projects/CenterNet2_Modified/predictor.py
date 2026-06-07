@@ -73,7 +73,10 @@ class VisualizationDemo(object):
                 instances = predictions["proposals"].to(self.cpu_device)
                 instances.pred_boxes = instances.proposal_boxes
                 instances.scores = instances.objectness_logits
-                instances.pred_classes[:] = -1
+                if not instances.has("pred_classes"):
+                    instances.pred_classes = torch.zeros(
+                        (len(instances),), dtype=torch.long, device=instances.scores.device
+                    )
                 if use_video_vis:
                     vis_output = visualizer.draw_instance_predictions(
                         image, predictions=instances)
@@ -121,7 +124,10 @@ class VisualizationDemo(object):
                 predictions = predictions["proposals"].to(self.cpu_device)
                 predictions.pred_boxes = predictions.proposal_boxes
                 predictions.scores = predictions.objectness_logits
-                predictions.pred_classes[:] = -1
+                if not predictions.has("pred_classes"):
+                    predictions.pred_classes = torch.zeros(
+                        (len(predictions),), dtype=torch.long, device=predictions.scores.device
+                    )
                 vis_frame = video_visualizer.draw_instance_predictions(frame, predictions)
 
             # Converts Matplotlib RGB format to OpenCV BGR format

@@ -1,5 +1,6 @@
 from .modeling.meta_arch.centernet_detector import CenterNetDetector
 from .modeling.dense_heads.centernet import CenterNet
+from .modeling.dense_heads.AROD import AROD
 from .modeling.roi_heads.custom_roi_heads import CustomROIHeads, CustomCascadeROIHeads
 
 from .modeling.backbone.fpn_p5 import build_p67_resnet_fpn_backbone

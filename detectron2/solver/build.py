@@ -58,7 +58,8 @@ def _generate_optimizer_class_with_gradient_clipping(
         if per_param_clipper is not None:
             for group in self.param_groups:
                 for p in group["params"]:
-                    per_param_clipper(p)
+                    if p.grad is not None and p.grad.numel() > 0:
+                        per_param_clipper(p)
         else:
             # global clipper for future use with detr
             # (https://github.com/facebookresearch/detr/pull/287)
