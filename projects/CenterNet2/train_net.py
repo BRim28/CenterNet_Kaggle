@@ -218,6 +218,11 @@ if __name__ == "__main__":
     args.dist_url = 'tcp://127.0.0.1:{}'.format(
         torch.randint(11111, 60000, (1,))[0].item())
     print("Command Line Args:", args)
+
+    if args.dataset_root is not None:
+        os.environ['DETECTRON2_DATASETS'] = args.dataset_root
+        logger.info("Overriding DETECTRON2_DATASETS with dataset_root: {}".format(args.dataset_root))
+      
     launch(
         main,
         args.num_gpus,

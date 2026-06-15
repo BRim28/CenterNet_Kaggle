@@ -14,9 +14,65 @@ from detectron2.modeling.proposal_generator.build import PROPOSAL_GENERATOR_REGI
 from detectron2.structures import Boxes, Instances, pairwise_iou
 from detectron2.utils import comm
 from detectron2.utils.events import get_event_storage
-from projects.CenterNet2_Modified.utils.activation_regulation_loss import containment_loss, spread_loss
+from projects.CenterNet2_Modified.utils.activation_regulation_loss import containment_loss, spread_loss, multiscale_seg_loss
 
 __all__ = ["AROD"]
+
+class PerLevelProjectionHead(nn.Module):
+    """Apply one projection per feature level and return a list of logits tensors."""
+
+    def __init__(self, projections: Sequence[nn.Module], output_strides: Sequence[int]):
+        super().__init__()
+        self.projections = nn.ModuleList(projections)
+        self.output_strides = list(output_strides)
+        self.num_outputs = len(self.projections)
+
+    def forward(self, features):
+        """Project each incoming feature map independently."""
+
+        feature_maps = _ensure_feature_list(features)
+        if len(feature_maps) != len(self.projections):
+            raise ValueError(f"Expected {len(self.projections)} feature maps, got {len(feature_maps)}")
+        return [projection(feature) for projection, feature in zip(self.projections, feature_maps)]
+
+
+def _init_projection_conv(projection: nn.Conv2d, prior_prob: Optional[float] = None) -> None:
+    """Initialize a class-logit projection layer with a low-confidence bias prior."""
+
+    nn.init.normal_(projection.weight, std=0.01)
+    if projection.bias is not None:
+        if prior_prob is None:
+            prior_prob = 0.01
+        bias_value = -math.log((1 - prior_prob) / prior_prob)
+        nn.init.constant_(projection.bias, bias_value)
+
+
+def build_projection(
+    input_shape: Dict[str, ShapeSpec],
+    in_features: Sequence[str],
+    num_classes: int,
+    projection_type: str = "standard",
+    proto_dim: int = 128,
+    hidden_channels: int = 256,
+    output_strides: Optional[Sequence[int]] = None,
+):
+    """Build the projection head used to turn FPN features into class logits."""
+
+    feature_channels = [int(input_shape[name].channels) for name in in_features]
+    if output_strides is None:
+        output_strides = [int(getattr(input_shape[name], "stride", 1) or 1) for name in in_features]
+    else:
+        output_strides = list(output_strides)
+
+    projection_type = projection_type.lower()
+
+    if projection_type == "standard":
+        projections = [nn.Conv2d(in_channels, num_classes, kernel_size=1, stride=1, padding=0) for in_channels in feature_channels]
+        for projection in projections:
+            _init_projection_conv(projection)
+        return PerLevelProjectionHead(projections, output_strides=output_strides)
+
+    raise ValueError(f"Unsupported projection type: {projection_type}")
 
 
 def _ensure_feature_list(features, feature_names: Optional[Sequence[str]] = None):
@@ -168,7 +224,7 @@ class AROD(nn.Module):
         self.num_classes = int(cfg.MODEL.CENTERNET.NUM_CLASSES)
         self.in_features = list(cfg.MODEL.CENTERNET.IN_FEATURES)
         self.strides = list(cfg.MODEL.CENTERNET.FPN_STRIDES)
-        self.scale_ranges = _expand_scale_ranges(cfg.MODEL.CENTERNET.SOI, len(self.in_features))
+        self.projection_type = str(getattr(cfg.MODEL.CENTERNET, "PROJECTION_TYPE", "standard"))
 
         self.activation_thresh = float(getattr(cfg.MODEL.CENTERNET, "ACTIVATION_TH", cfg.MODEL.CENTERNET.INFERENCE_TH))
         self.inference_thresh = float(getattr(cfg.MODEL.CENTERNET, "INFERENCE_TH", 0.0001))
@@ -188,66 +244,106 @@ class AROD(nn.Module):
         self._debug_batch_counter = 0
         self.use_containment_loss = bool(getattr(cfg.MODEL.CENTERNET, "USE_CONTAINMENT_LOSS", False))
         self.use_spread_loss = bool(getattr(cfg.MODEL.CENTERNET, "USE_SPREAD_LOSS", False))
+        self.gt_mode = str(getattr(cfg.MODEL.CENTERNET, "GT_MODE", "split")).lower()
 
-        self.projections = nn.ModuleList()
-        for feature_name in self.in_features:
-            in_channels = input_shape[feature_name].channels
-            projection = nn.Conv2d(in_channels, self.num_classes, kernel_size=1, stride=1, padding=0)
-            nn.init.normal_(projection.weight, std=0.01)
-            prior_prob = float(cfg.MODEL.CENTERNET.PRIOR_PROB)
-            bias_value = -math.log((1 - prior_prob) / prior_prob)
-            nn.init.constant_(projection.bias, bias_value)
-            self.projections.append(projection)
+        self.projection = build_projection(
+            input_shape=input_shape,
+            in_features=self.in_features,
+            num_classes=self.num_classes,
+            projection_type=self.projection_type,
+            proto_dim=int(getattr(cfg.MODEL.CENTERNET, "PROJECTION_PROTO_DIM", 128)),
+            hidden_channels=int(getattr(cfg.MODEL.CENTERNET, "PROJECTION_HIDDEN_CHANNELS", 256)),
+            output_strides=self.strides,
+        )
+        self.output_strides = list(getattr(self.projection, "output_strides", self.strides))
+        self.projection_levels = int(getattr(self.projection, "num_outputs", len(self.output_strides)))
+        self.scale_ranges = _expand_scale_ranges(cfg.MODEL.CENTERNET.SOI, self.projection_levels)
 
         self.bg_class_id = self.num_classes
 
-    def _build_debug_gt_maps(self, level_logits, gt_instances):
-        '''For Debugging'''
-        gt_maps = []
-        scale_ranges = torch.tensor(
-            self.scale_ranges,
-            device=level_logits[0].device,
-            dtype=level_logits[0].dtype,
-        )
-        low_ranges = scale_ranges[:, 0]
-        high_ranges = scale_ranges[:, 1]
+    def _build_debug_gt_maps(self, target_maps):
+        """Convert target maps into CPU arrays for visualization."""
+
+        return [
+            [target_maps[level_index][image_idx].detach().cpu().numpy() for level_index in range(len(target_maps))]
+            for image_idx in range(target_maps[0].shape[0])
+        ]
+
+    def _build_target_maps(self, level_logits, gt_instances):
+        """Build GT target maps in either split or resize mode."""
+
+        target_maps = [logits.new_zeros(logits.shape) for logits in level_logits]
+        if self.gt_mode not in {"split", "resize"}:
+            raise ValueError(f"Unsupported GT mode: {self.gt_mode}")
+
+        if self.gt_mode == "split":
+            scale_ranges = torch.tensor(
+                self.scale_ranges,
+                device=level_logits[0].device,
+                dtype=level_logits[0].dtype,
+            )
+            low_ranges = scale_ranges[:, 0]
+            high_ranges = scale_ranges[:, 1]
+
+            for image_idx, instances in enumerate(gt_instances):
+                if instances is None or len(instances) == 0:
+                    continue
+
+                boxes = instances.gt_boxes.tensor.to(level_logits[0].device)
+                labels = instances.gt_classes.to(level_logits[0].device)
+                sizes = torch.sqrt(instances.gt_boxes.area().to(level_logits[0].device).clamp(min=0))
+
+                level_mask = (sizes[:, None] >= low_ranges[None, :]) & (
+                    (sizes[:, None] < high_ranges[None, :]) | torch.isinf(high_ranges[None, :])
+                )
+                level_indices = level_mask.float().argmax(dim=1)
+
+                for box, label, level_index in zip(boxes, labels, level_indices):
+                    class_id = int(label.item())
+                    if class_id < 0 or class_id >= self.num_classes:
+                        continue
+
+                    level_index = int(level_index.item())
+                    stride = float(self.output_strides[level_index])
+                    _, height, width = target_maps[level_index][image_idx].shape
+
+                    x0 = torch.clamp(torch.floor(box[0] / stride).long(), 0, width - 1)
+                    y0 = torch.clamp(torch.floor(box[1] / stride).long(), 0, height - 1)
+                    x1 = torch.clamp(torch.ceil(box[2] / stride).long(), x0 + 1, width)
+                    y1 = torch.clamp(torch.ceil(box[3] / stride).long(), y0 + 1, height)
+                    target_maps[level_index][image_idx, class_id, y0:y1, x0:x1] = 1.0
+            return target_maps
+
+        base_stride = float(self.output_strides[0])
+        base_height, base_width = target_maps[0].shape[-2:]
+        base_map = target_maps[0]
 
         for image_idx, instances in enumerate(gt_instances):
-            per_level_maps = [
-                level_logits[level_idx][image_idx].new_zeros(level_logits[level_idx][image_idx].shape)
-                for level_idx in range(len(level_logits))
-            ]
             if instances is None or len(instances) == 0:
-                gt_maps.append(per_level_maps)
                 continue
 
             boxes = instances.gt_boxes.tensor.to(level_logits[0].device)
             labels = instances.gt_classes.to(level_logits[0].device)
-            sizes = torch.sqrt(instances.gt_boxes.area().to(level_logits[0].device).clamp(min=0))
 
-            level_mask = (sizes[:, None] >= low_ranges[None, :]) & (
-                (sizes[:, None] < high_ranges[None, :]) | torch.isinf(high_ranges[None, :])
-            )
-            level_indices = level_mask.float().argmax(dim=1)
-
-            for box, label, level_index in zip(boxes, labels, level_indices):
+            for box, label in zip(boxes, labels):
                 class_id = int(label.item())
                 if class_id < 0 or class_id >= self.num_classes:
                     continue
 
-                level_index = int(level_index.item())
-                stride = float(self.strides[level_index])
-                _, height, width = per_level_maps[level_index].shape
+                x0 = torch.clamp(torch.floor(box[0] / base_stride).long(), 0, base_width - 1)
+                y0 = torch.clamp(torch.floor(box[1] / base_stride).long(), 0, base_height - 1)
+                x1 = torch.clamp(torch.ceil(box[2] / base_stride).long(), x0 + 1, base_width)
+                y1 = torch.clamp(torch.ceil(box[3] / base_stride).long(), y0 + 1, base_height)
+                base_map[image_idx, class_id, y0:y1, x0:x1] = 1.0
 
-                x0 = torch.clamp(torch.floor(box[0] / stride).long(), 0, width - 1)
-                y0 = torch.clamp(torch.floor(box[1] / stride).long(), 0, height - 1)
-                x1 = torch.clamp(torch.ceil(box[2] / stride).long(), x0 + 1, width)
-                y1 = torch.clamp(torch.ceil(box[3] / stride).long(), y0 + 1, height)
-                per_level_maps[level_index][class_id, y0:y1, x0:x1] = 1.0
+        for level_index in range(1, len(level_logits)):
+            level_shape = target_maps[level_index].shape[-2:]
+            if level_shape == base_map.shape[-2:]:
+                target_maps[level_index] = base_map.clone()
+            else:
+                target_maps[level_index] = F.interpolate(base_map.float(), size=level_shape, mode="nearest").to(base_map.dtype)
 
-            gt_maps.append(per_level_maps)
-
-        return gt_maps
+        return target_maps
 
     def _make_mosaic(self, maps_per_level, title: str, row_labels: List[str], col_labels: List[str], max_tile_side: int = 256):
         '''For Debugging'''
@@ -321,7 +417,7 @@ class AROD(nn.Module):
 
         return canvas
 
-    def _save_debug_visualization(self, images, level_logits, gt_instances, losses, debug_overlays=None):
+    def _save_debug_visualization(self, images, level_logits, target_maps, losses, debug_overlays=None):
         '''For Debugging'''
         if not self.debug:
             return
@@ -335,7 +431,10 @@ class AROD(nn.Module):
             iter_idx = int(get_event_storage().iter)
         except Exception:
             iter_idx = -1
-
+        
+        if iter_idx%10 != 0:
+            return
+        
         loss_text = " | ".join(
             f"{name}={float(value.detach().cpu().item()):.4f}"
             for name, value in losses.items()
@@ -344,9 +443,9 @@ class AROD(nn.Module):
         if not loss_text:
             loss_text = "no_losses"
 
-        gt_maps = self._build_debug_gt_maps(level_logits, gt_instances)
+        gt_maps = self._build_debug_gt_maps(target_maps)
         row_labels = [f"C{class_id}" for class_id in range(self.num_classes)]
-        col_labels = [f"L{level_idx}" for level_idx in range(len(self.in_features))]
+        col_labels = [f"L{level_idx}" for level_idx in range(len(level_logits))]
 
         for image_idx, image_size in enumerate(images.image_sizes):
             pred_maps = []
@@ -354,9 +453,9 @@ class AROD(nn.Module):
             for class_id in range(self.num_classes):
                 pred_row = []
                 gt_row = []
-                for level_idx in range(len(self.in_features)):
+                for level_idx in range(len(level_logits)):
                     pred_map = level_logits[level_idx][image_idx, class_id].detach().sigmoid().cpu().numpy()
-                    gt_map = gt_maps[image_idx][level_idx][class_id].detach().cpu().numpy()
+                    gt_map = gt_maps[image_idx][level_idx][class_id]
                     pred_row.append(pred_map)
                     gt_row.append(gt_map)
                 pred_maps.append(pred_row)
@@ -444,7 +543,7 @@ class AROD(nn.Module):
     def _build_gt_by_scale_and_class(self, gt_instances):
         batch_targets = []
         for instances in gt_instances:
-            per_level = [[list() for _ in range(self.num_classes)] for _ in range(len(self.in_features))]
+            per_level = [[list() for _ in range(self.num_classes)] for _ in range(self.projection_levels)]
             if instances is None or len(instances) == 0:
                 batch_targets.append(per_level)
                 continue
@@ -463,7 +562,7 @@ class AROD(nn.Module):
         return batch_targets
 
     def _empty_instances(self, image_size: Tuple[int, int]):
-        device = self.projections[0].weight.device
+        device = next(self.projection.parameters()).device
         instances = Instances(image_size)
         empty_boxes = Boxes(torch.zeros((0, 4), device=device))
         instances.pred_boxes = empty_boxes
@@ -492,7 +591,7 @@ class AROD(nn.Module):
         level_index: int,
         threshold: float,
     ) -> List[dict]:
-        stride = int(self.strides[level_index])
+        stride = int(self.output_strides[level_index])
         class_probs = level_logits.sigmoid().detach().cpu().numpy()
         detections = []
 
@@ -579,7 +678,7 @@ class AROD(nn.Module):
 
     def _build_instances(self, image_size: Tuple[int, int], detections: List[dict]):
         if len(detections) == 0:
-            device = self.projections[0].weight.device
+            device = next(self.projection.parameters()).device
             instances = Instances(image_size)
             empty_boxes = Boxes(torch.zeros((0, 4), device=device))
             instances.pred_boxes = empty_boxes
@@ -751,47 +850,14 @@ class AROD(nn.Module):
 
     def _compute_training_losses(self, images, level_logits, gt_instances):
         device = level_logits[0].device
-        target_maps = [logits.new_zeros(logits.shape) for logits in level_logits]
+        target_maps = self._build_target_maps(level_logits, gt_instances)
         box_l1_losses = []
         box_giou_losses = []
         debug_overlays = [[] for _ in gt_instances] if self.debug else None
 
-        scale_ranges = torch.tensor(self.scale_ranges, device=device, dtype=level_logits[0].dtype)
-        low_ranges = scale_ranges[:, 0]
-        high_ranges = scale_ranges[:, 1]
-
-        for image_idx, instances in enumerate(gt_instances):
-            if instances is None or len(instances) == 0:
-                continue
-
-            boxes = instances.gt_boxes.tensor.to(device)
-            labels = instances.gt_classes.to(device)
-            #FIXME wrt CVLR: This assumes roughly square boxes, which may not hold for all datasets. Consider using max(box_w, box_h) or a more sophisticated approach.
-            sizes = torch.sqrt(instances.gt_boxes.area().to(device).clamp(min=0))
-            image_height, image_width = images.image_sizes[image_idx]
-            image_scale = boxes.new_tensor([image_width, image_height, image_width, image_height])
-
-            level_mask = (sizes[:, None] >= low_ranges[None, :]) & (
-                (sizes[:, None] < high_ranges[None, :]) | torch.isinf(high_ranges[None, :])
-            )
-            level_indices = level_mask.float().argmax(dim=1)
-
-            for obj_idx in range(boxes.shape[0]):
-                class_id = int(labels[obj_idx].item())
-                if class_id < 0 or class_id >= self.num_classes:
-                    continue
-
-                level_index = int(level_indices[obj_idx].item())
-                stride = float(self.strides[level_index])
-                _, height, width = level_logits[level_index][image_idx].shape
-                box = boxes[obj_idx]
-                #FIXME wrt CVLR: Make sure that the stride-based scaling is correct
-                x0 = torch.clamp(torch.floor(box[0] / stride).long(), 0, width - 1)
-                y0 = torch.clamp(torch.floor(box[1] / stride).long(), 0, height - 1)
-                x1 = torch.clamp(torch.ceil(box[2] / stride).long(), x0 + 1, width)
-                y1 = torch.clamp(torch.ceil(box[3] / stride).long(), y0 + 1, height)
-
-                target_maps[level_index][image_idx, class_id, y0:y1, x0:x1] = 1.0
+        #FIXME: Manually selecting a subset of feature maps below
+        level_logits = level_logits[:4]
+        target_maps = target_maps[:4]
 
         #         if debug_overlays is not None:
         #             debug_overlays[image_idx].append(
@@ -844,13 +910,18 @@ class AROD(nn.Module):
         #     for level_index, logits in enumerate(level_logits)
         # ]
 
-        # zero = level_logits[0].new_tensor(0.0)
+        zero = level_logits[0].new_tensor(0.0)
         # losses = {
         #     "loss_cls": torch.stack(cls_losses).mean() if len(cls_losses) else zero,
         #     "loss_giou": torch.stack(box_giou_losses).mean() if len(box_giou_losses) else zero,
         #     "loss_l1": torch.stack(box_l1_losses).mean() if len(box_l1_losses) else zero,
         # }
         losses = {}
+
+        bce_dice_loss = multiscale_seg_loss(level_logits, target_maps, pos_weight=1, dice_weight=0)
+        
+        losses["bce_dice_loss"] = bce_dice_loss
+
         if self.use_containment_loss:
             # print([
             #     (target_maps[level_index].shape, level_logits[level_index].shape)
@@ -858,8 +929,9 @@ class AROD(nn.Module):
             # ])
             # [(torch.Size([8, 1, 72, 88]), torch.Size([8, 1, 72, 88])), (torch.Size([8, 1, 36, 44]), torch.Size([8, 1, 36, 44])), (torch.Size([8, 1, 18, 22]), torch.Size([8, 1, 18, 22])), (torch.Size([8, 1, 9, 11]), torch.Size([8, 1, 9, 11])), (torch.Size([8, 1, 5, 6]), torch.Size([8, 1, 5, 6]))]
             # save_target_maps_grid(target_maps, self.output_dir, images)
+            loss_weights = [0.9, 0.8, 0.7, 0.6, 0.5]
             containment_losses = [
-                containment_loss(target_maps[level_index], level_logits[level_index], activation="sigmoid")
+                containment_loss(target_maps[level_index], level_logits[level_index], activation="sigmoid", quantile=0.2, weight=1.0,debug=self.output_dir+"/debug/") * loss_weights[level_index] 
                 for level_index in range(len(level_logits))
             ]
             losses["loss_containment"] = (
@@ -868,27 +940,28 @@ class AROD(nn.Module):
 
         if self.use_spread_loss:
             spread_losses = [
-                spread_loss(target_maps[level_index], level_logits[level_index], activation="sigmoid")
+                spread_loss(target_maps[level_index], level_logits[level_index], activation="sigmoid", quantile=0.2, weight=0.2)
                 for level_index in range(len(level_logits))
             ]
             losses["loss_spread"] = torch.stack(spread_losses).mean() if len(spread_losses) else zero
 
         if self.debug:
             self._debug_overlays = debug_overlays
+        self._last_target_maps = target_maps
 
         return losses
 
     def forward(self, images, features, gt_instances):
         feature_maps = self._feature_maps(features)
-        level_logits = [projection(feature) for projection, feature in zip(self.projections, feature_maps)]
+        level_logits = self.projection(feature_maps)
 
         if self.training and gt_instances is not None:
             losses = self._compute_training_losses(images, level_logits, gt_instances)
             if self.debug:
                 self._save_debug_visualization(
                     images,
-                    level_logits,
-                    gt_instances,
+                    level_logits[:4],
+                    getattr(self, "_last_target_maps", level_logits),
                     losses,
                     getattr(self, "_debug_overlays", None),
                 )

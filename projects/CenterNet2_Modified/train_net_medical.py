@@ -191,7 +191,11 @@ def setup(args):
 
     if '/auto' in cfg.OUTPUT_DIR:
         file_name = os.path.basename(args.config_file)[:-5]
-        cfg.OUTPUT_DIR = cfg.OUTPUT_DIR.replace('/auto', '/{}'.format(file_name))
+        loss_name = ''.join([
+                    '_Lc' if cfg.MODEL.CENTERNET.USE_CONTAINMENT_LOSS else '',
+                    '_Ls' if cfg.MODEL.CENTERNET.USE_SPREAD_LOSS else '',
+                ])
+        cfg.OUTPUT_DIR = cfg.OUTPUT_DIR.replace('/auto', '/{}'.format(file_name)) + '_' + cfg.MODEL.CENTERNET.PROJECTION_TYPE + loss_name
         logger.info('OUTPUT_DIR: {}'.format(cfg.OUTPUT_DIR))
     cfg.freeze()
     default_setup(cfg, args)

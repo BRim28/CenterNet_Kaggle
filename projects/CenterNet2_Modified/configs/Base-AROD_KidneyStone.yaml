@@ -35,8 +35,10 @@ MODEL:
     BOX_L1_WEIGHT: 1.0
     BOX_GIOU_WEIGHT: 1.0
     CLS_LOSS_WEIGHT: 1.0
-    USE_CONTAINMENT_LOSS: True
+    USE_CONTAINMENT_LOSS: False
     USE_SPREAD_LOSS: False
+    PROJECTION_TYPE: 'standard' #'standard', 'dynamic', 'dynamic_gic', {'cross_scale_attention', 'attention_fusion'}, {'multiscale_fusion', 'many_to_one', 'fused'}
+    GT_MODE: 'split' #'split', 'resize'
     PRE_NMS_TOPK_TRAIN: 4000
     POST_NMS_TOPK_TRAIN: 2000
     PRE_NMS_TOPK_TEST: 1000
@@ -53,8 +55,8 @@ SOLVER:
   IMS_PER_BATCH: 16
   BASE_LR: 0.02
   STEPS: (60000, 80000)
-  MAX_ITER: 1000000
-  CHECKPOINT_PERIOD: 10000
+  MAX_ITER: 2000
+  CHECKPOINT_PERIOD: 1000
   WARMUP_ITERS: 100
   WARMUP_FACTOR: 0.025
   CLIP_GRADIENTS:

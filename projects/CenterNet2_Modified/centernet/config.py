@@ -46,8 +46,11 @@ def add_centernet_config(cfg):
     _C.MODEL.CENTERNET.MORE_POS_THRESH = 0.2
     _C.MODEL.CENTERNET.MORE_POS_TOPK = 9
     _C.MODEL.CENTERNET.NOT_NORM_REG = True
+
     _C.MODEL.CENTERNET.USE_CONTAINMENT_LOSS = False
     _C.MODEL.CENTERNET.USE_SPREAD_LOSS = False
+    _C.MODEL.CENTERNET.PROJECTION_TYPE = 'standard' #'standard', 'dynamic', 'dynamic_gic', {'cross_scale_attention', 'attention_fusion'}, {'multiscale_fusion', 'many_to_one', 'fused'}
+    _C.MODEL.CENTERNET.GT_MODE = 'split' #'split', 'resize'
 
     _C.MODEL.ROI_BOX_HEAD.USE_SIGMOID_CE = False
     _C.MODEL.ROI_BOX_HEAD.PRIOR_PROB = 0.01
