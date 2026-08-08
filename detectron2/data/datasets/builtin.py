@@ -64,6 +64,42 @@ _PREDEFINED_SPLITS_COCO["kidneystone"] = {
     ),
 }
 
+# Custom COCO-format dataset. Keep metadata empty so classes come from JSON.
+_PREDEFINED_SPLITS_COCO["busi"] = {
+    "BUSI_train": (
+        "BUSI/coco_format/train",
+        "BUSI/coco_format/annotations/instances_train.json",
+    ),
+    "BUSI_test": (
+        "BUSI/coco_format/test",
+        "BUSI/coco_format/annotations/instances_test.json",
+    ),
+}
+
+# Custom COCO-format dataset. Keep metadata empty so classes come from JSON.
+_PREDEFINED_SPLITS_COCO["uwskin"] = {
+    "UWSKIN_train": (
+        "UWSKIN/coco_format/train",
+        "UWSKIN/coco_format/annotations/instances_train.json",
+    ),
+    "UWSKIN_test": (
+        "UWSKIN/coco_format/test",
+        "UWSKIN/coco_format/annotations/instances_test.json",
+    ),
+}
+
+# Custom COCO-format dataset. Keep metadata empty so classes come from JSON.
+_PREDEFINED_SPLITS_COCO["oralxrays9"] = {
+    "OralXrays9_train": (
+        "OralXrays-9/train2017",
+        "OralXrays-9/annotations/instances_train2017.json",
+    ),
+    "OralXrays9_test": (
+        "OralXrays-9/val2017",
+        "OralXrays-9/annotations/instances_val2017.json",
+    ),
+}
+
 _PREDEFINED_SPLITS_COCO["coco_person"] = {
     "keypoints_coco_2014_train": (
         "coco/train2014",
@@ -272,6 +308,7 @@ def register_all_ade20k(root):
 if __name__.endswith(".builtin"):
     # Assume pre-defined datasets live in `./datasets`.
     _root = os.getenv("DETECTRON2_DATASETS", "datasets")
+    # _root = "../Cross_DINO/DATASETS/"
     register_all_coco(_root)
     register_all_lvis(_root)
     register_all_cityscapes(_root)

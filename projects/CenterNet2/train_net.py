@@ -190,7 +190,7 @@ def main(args):
     logger.info("Model:\n{}".format(model))
     if args.eval_only:
         DetectionCheckpointer(model, save_dir=cfg.OUTPUT_DIR).resume_or_load(
-            cfg.MODEL.WEIGHTS, resume=args.resume
+            cfg.OUTPUT_DIR+"/model_final.pth", resume=args.resume
         )
         if cfg.TEST.AUG.ENABLED:
             logger.info("Running inference with test-time augmentation ...")

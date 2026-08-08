@@ -195,7 +195,7 @@ def setup(args):
                     '_Lc' if cfg.MODEL.CENTERNET.USE_CONTAINMENT_LOSS else '',
                     '_Ls' if cfg.MODEL.CENTERNET.USE_SPREAD_LOSS else '',
                 ])
-        cfg.OUTPUT_DIR = cfg.OUTPUT_DIR.replace('/auto', '/{}'.format(file_name)) + '_' + cfg.MODEL.CENTERNET.PROJECTION_TYPE + loss_name
+        cfg.OUTPUT_DIR = cfg.OUTPUT_DIR.replace('/auto', '/{}'.format(file_name)) + '_' + cfg.MODEL.CENTERNET.PROJECTION_TYPE + '_' + cfg.MODEL.CENTERNET.GT_MODE + loss_name
         logger.info('OUTPUT_DIR: {}'.format(cfg.OUTPUT_DIR))
     cfg.freeze()
     default_setup(cfg, args)
@@ -206,10 +206,11 @@ def main(args):
     cfg = setup(args)
 
     model = build_model(cfg)
-    logger.info("Model:\n{}".format(model))
+    #FIXME: commenting for now for clean output
+    # logger.info("Model:\n{}".format(model))
     if args.eval_only:
         DetectionCheckpointer(model, save_dir=cfg.OUTPUT_DIR).resume_or_load(
-            cfg.MODEL.WEIGHTS, resume=args.resume
+            cfg.OUTPUT_DIR+'/model_final.pth', resume=args.resume
         )
         if cfg.TEST.AUG.ENABLED:
             logger.info("Running inference with test-time augmentation ...")

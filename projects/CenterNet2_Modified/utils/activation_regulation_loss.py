@@ -1,8 +1,9 @@
 
 import torch.nn.functional as F
 import torch
+import math
 import os
-
+import numpy as np
 import torch.nn as nn
 import matplotlib.pyplot as plt
 from datetime import datetime
@@ -41,8 +42,13 @@ def _prepare_pairwise_inputs(Y: torch.Tensor, Y_hat: torch.Tensor) -> tuple[torc
 def _activate_and_threshold(Y_hat: torch.Tensor, activation: str = "relu", quantile=None) -> torch.Tensor:
     if activation == "relu":
         Y_hat = torch.relu(Y_hat)
+        Y_hat = Y_hat - Y_hat.amin(dim=(2, 3), keepdim=True)
+        Y_hat = Y_hat / Y_hat.amax(dim=(2, 3), keepdim=True).clamp(min=1e-6)
+                        
     elif activation == "sigmoid":
         Y_hat = torch.sigmoid(Y_hat)
+    elif activation == None:
+        pass
     else:
         raise ValueError(f"Unsupported activation '{activation}'")
 
@@ -127,39 +133,6 @@ def activation_mass_loss(Y, Y_hat, weight=1.0):
 
 
 
-def multiscale_bce_loss(preds, gt, pos_weight=10.0, weights=None):
-    """
-    preds: list of logits tensors
-           [(B,1,H,W), (B,1,H/2,W/2), ...]
-
-    gt:    (B,1,H,W) binary mask
-    """
-
-    if weights is None:
-        weights = [1.0] * len(preds)
-
-    criterion = nn.BCEWithLogitsLoss(
-        pos_weight=torch.tensor([pos_weight],
-                                device=gt.device)
-    )
-
-    total_loss = 0.0
-
-    for pred, w in zip(preds, weights):
-
-        gt_scaled = gt
-        # F.interpolate(
-        #     gt.float(),
-        #     size=pred.shape[-2:],
-        #     mode="nearest"
-        # )
-
-        loss = criterion(pred, gt_scaled)
-
-        total_loss += w * loss
-
-    return total_loss
-
 
 def dice_loss(logits, targets, eps=1e-6):
 
@@ -210,3 +183,202 @@ def multiscale_seg_loss(
         )
 
     return total_loss
+
+
+def multiscale_bce_loss(
+    preds,
+    gt,
+    pos_weight=1.0,
+    scale_weights=None,
+):
+    criterion = nn.BCEWithLogitsLoss(pos_weight=torch.tensor([pos_weight],device=gt[0].device))
+    total_loss = 0.0
+    for idx, pred in enumerate(preds):
+        scale_w = scale_weights[idx] if scale_weights is not None else 1.0
+        bce = criterion(pred, gt[idx])
+        total_loss += scale_w * bce
+    return total_loss
+
+
+class instance_projection_module(nn.Module):
+    def __init__(self, D):
+        self.gate_mlp = nn.Sequential(
+            nn.Linear(D, D),
+            nn.ReLU(),
+            nn.Linear(D, D)
+        )
+
+        self.dynamic_mlp = nn.Sequential(
+            nn.Linear(D, D),
+            nn.ReLU(),
+            nn.Linear(D, D * D)
+        )
+
+        self.q_proj = nn.Linear(D, D)
+        self.k_proj = nn.Linear(D, D)
+        self.v_proj = nn.Linear(D, D)
+
+
+def saliency_regulation_loss(target_maps, level_logits, level_features, images, gt_instances, threshold=1e-6, outpath=None, quantile=0.99, box_threshold=None, num_classes=None, iter_idx=None, projection_module=None, instance_projection_method="cross_attention"):
+    device = level_logits[0].device
+    total_falseNeg_loss = torch.tensor(0.0, device=device)
+    total_containment_loss = torch.tensor(0.0, device=device)
+    total_spread_loss = torch.tensor(0.0, device=device)
+    # 1. Iterate over all images in the batch
+    for image_idx, instances in enumerate(gt_instances):
+        if instances is None or len(instances) == 0:
+            continue
+        boxes = instances.gt_boxes.tensor.to(device)
+        class_labels = instances.gt_classes.to(device)
+        proposal_levels = instances.proposal_levels.to(device)
+        proposal_centers = instances.proposal_centers.to(device)   
+        image_size = images.image_sizes[image_idx]
+        img_h, img_w = image_size
+        save_vis = (outpath is not None and iter_idx is not None and iter_idx % 100 == 0)
+        if save_vis:
+            img = images.tensor[image_idx, :3, :img_h, :img_w].detach().cpu()
+            img = img.permute(1, 2, 0)
+            img = (img - img.min()) / (img.max() - img.min() + 1e-6)
+            vis_rows = []
+        image_falseNeg_loss = torch.tensor(0.0, device=device)
+        image_containment_loss = torch.tensor(0.0, device=device)
+        image_spread_loss = torch.tensor(0.0, device=device)
+        # 1. Iterate over all ground truth objects in the image
+        for gt_object_id, (box, cls_label, proposal_lvl, proposal_ctr) in enumerate(zip(boxes, class_labels, proposal_levels, proposal_centers)):
+            cls_label = int(cls_label.item())
+            # generating the box mask for saliency loss calculation for individual object instace
+            gt_map = torch.zeros((img_h, img_w), device=device, dtype=torch.float32)
+            if cls_label < 0 or cls_label >= num_classes:
+                    continue
+            x0 = torch.clamp(torch.floor(box[0]).long(), 0, img_w - 1)
+            y0 = torch.clamp(torch.floor(box[1]).long(), 0, img_h - 1)
+            x1 = torch.clamp(torch.ceil(box[2]).long(), x0 + 1, img_w)
+            y1 = torch.clamp(torch.ceil(box[3]).long(), y0 + 1, img_h)
+            gt_map[y0:y1, x0:x1] = 1.0
+            proposal_score = level_logits[proposal_lvl][image_idx, cls_label, proposal_ctr[1], proposal_ctr[0]]
+            # gt_score = target_maps[proposal_lvl][image_idx, cls_label, proposal_ctr[1], proposal_ctr[0]]
+            # print(f"GT Score: {gt_score.item():.4f}, Pred Score: {proposal_score.item():.4f}, Selected: {proposal_score.item() >= threshold}")
+            
+            #TODO: Try removing this loss during ablation to see if it improves performance
+            if proposal_score.item() < threshold:
+                image_falseNeg_loss += 1-proposal_score.item()
+            
+
+
+
+
+
+
+            
+            # 3. Calculate the similarity wrt the proposal embedding and the feature maps at the proposal level
+            # Simple Multiplication
+            # embedding = level_features[image_idx, :, proposal_ctr[1], proposal_ctr[0]]
+            # embedding = embedding.view(1, -1, 1, 1)
+            # new_maps = level_features[image_idx:image_idx+1] * torch.embedding    # [1,C,H,W]
+            # new_maps_projected = new_maps.sum(dim=1, keepdim=True) 
+
+            # OR use cosine similarity
+            instance_projection = projection_module[proposal_lvl]
+            feature = level_features[proposal_lvl][image_idx]           # [D,H,W]
+            feature.requires_grad_(True)
+            D,H,W = feature.shape
+            instance_embedding = feature[:, proposal_ctr[1], proposal_ctr[0]]
+            feature_flat = feature.flatten(1).T           # [HW,D]
+
+            if instance_projection_method == "channel_gate":
+                gate = torch.sigmoid(instance_projection.gate_mlp(instance_embedding))   # [D]
+                new_maps = feature * gate.view(D,1,1)
+                new_maps_projected = new_maps.sum(0, keepdim=True).unsqueeze(0)
+
+            if instance_projection_method == "dynamic_conv":
+                weight = instance_projection.dynamic_mlp(instance_embedding)
+                weight = weight.view(D, D)                  # output x input
+                feature_flat = feature.view(D, -1)          # [D,HW]
+                new_maps = (weight @ feature_flat).view(D,H,W)
+                new_maps_projected = new_maps.sum(0, keepdim=True).unsqueeze(0)
+
+            if instance_projection_method == "cross_attention":
+                q = instance_projection.q_proj(instance_embedding).unsqueeze(0)    # [1,D]
+                k = instance_projection.k_proj(feature_flat)                       # [HW,D]
+                v = instance_projection.v_proj(feature_flat)                       # [HW,D]
+                attn = torch.softmax(q @ k.T / math.sqrt(D), dim=-1)   # [1,HW]
+                context = attn @ v                                 # [1,D]
+                new_maps = feature * context.view(D,1,1)
+                new_maps_projected = new_maps.sum(0, keepdim=True).unsqueeze(0)
+
+            if instance_projection_method == "spatial_gate":
+                feature_flat = feature.flatten(1).T                 # [HW,D]
+                sim = F.cosine_similarity(feature_flat,instance_embedding.unsqueeze(0),dim=1).view(1, H, W)                                     # [1,H,W]
+                gate = torch.sigmoid(5.0 * sim)                     # optional sharpening
+                new_maps = feature * gate                           # broadcast -> [D,H,W]
+                new_maps_projected = new_maps.sum(0, keepdim=True).unsqueeze(0)
+
+            new_maps_projected = torch.sigmoid(new_maps_projected)
+            instance_score = new_maps_projected[0,0,proposal_ctr[1],proposal_ctr[0]]
+            
+            grads = torch.autograd.grad(instance_score,new_maps,retain_graph=True)[0] # [D,H,W]
+                        
+            weights = grads.mean(dim=(1,2), keepdim=True)  # [D,1,1]
+
+            raw_cam = (weights * new_maps).sum(dim=0, keepdim=True)   # [1,H,W]
+
+            # cam = F.relu(cam)
+
+            raw_cam = F.interpolate(
+                raw_cam.unsqueeze(0),                          # [1,1,H,W]
+                size=image_size,
+                mode="bilinear",
+                align_corners=False
+            )[0,0]
+
+
+            # weights = grads_i.mean(dim=(2, 3), keepdim=True)
+            # raw_cam = (weights * feature_i).sum(dim=1, keepdim=True)
+            # raw_cam = F.interpolate(raw_cam, size=image_size, mode="bilinear", align_corners=False)[0, 0]
+            if save_vis and image_idx==0:
+                cam = raw_cam.detach().cpu()
+                cam = torch.relu(cam)
+                cam = cam - cam.min()
+                cam = cam / cam.max().clamp(min=1e-6)
+                
+                cam_sigmoid = torch.sigmoid(torch.relu(raw_cam)).detach().cpu()
+                gt = gt_map.detach().cpu()
+                fig, axes = plt.subplots(1, 3, figsize=(12, 4))
+                # GT
+                axes[0].imshow(img)
+                axes[0].imshow(gt, alpha=0.45, cmap="Reds")
+                axes[0].set_title("GT")
+                # Raw CAM
+                axes[1].imshow(img)
+                axes[1].imshow(cam, alpha=0.45, cmap="jet")
+                axes[1].set_title("CAM")
+                # Sigmoid CAM
+                axes[2].imshow(img)
+                axes[2].imshow(cam_sigmoid, alpha=0.45, cmap="jet", vmin=0, vmax=1)
+                axes[2].set_title("Sigmoid CAM")
+                for ax in axes:
+                    ax.axis("off")
+                fig.canvas.draw()
+                row = np.asarray(fig.canvas.buffer_rgba())[..., :3]
+                plt.close(fig)
+                vis_rows.append(row)
+            # calculating the activation regulation loss between the generated saliency map and the ground truth box mask
+            loss_containment = containment_loss(gt_map.unsqueeze(0).unsqueeze(0), raw_cam.unsqueeze(0).unsqueeze(0), activation="sigmoid", quantile=quantile, weight=1.0)
+            loss_spread = spread_loss(gt_map.unsqueeze(0).unsqueeze(0), raw_cam.unsqueeze(0).unsqueeze(0), activation="sigmoid", quantile=quantile, weight=1.0)
+            image_containment_loss += loss_containment
+            image_spread_loss += loss_spread
+        #FIXME: check if i should divide by the following or count the valid instances where they are not skipped using continue in the above loops
+        image_falseNeg_loss /= len(boxes)
+        image_containment_loss /= len(boxes)
+        image_spread_loss /= len(boxes)
+        total_falseNeg_loss += image_falseNeg_loss
+        total_containment_loss += image_containment_loss
+        total_spread_loss += image_spread_loss
+        if save_vis and len(vis_rows):
+            canvas = np.vstack(vis_rows)
+            os.makedirs(outpath, exist_ok=True)
+            plt.imsave(os.path.join(outpath, f"iter_{iter_idx:06d}.png"),canvas)
+    total_falseNeg_loss /= len(gt_instances)
+    total_containment_loss /= len(gt_instances)
+    total_spread_loss /= len(gt_instances)
+    return total_falseNeg_loss, total_containment_loss, total_spread_loss

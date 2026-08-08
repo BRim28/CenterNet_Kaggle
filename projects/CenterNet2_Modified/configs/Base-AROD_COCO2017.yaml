@@ -1,0 +1,78 @@
+MODEL:
+  META_ARCHITECTURE: "GeneralizedRCNN"
+  PROPOSAL_GENERATOR:
+    NAME: "AROD"
+  BACKBONE:
+    NAME: "build_p67_resnet_fpn_backbone"
+  WEIGHTS: "detectron2://ImageNetPretrained/MSRA/R-50.pkl"
+  RESNETS:
+    DEPTH: 50
+    OUT_FEATURES: ["res3", "res4", "res5"]
+  FPN:
+    IN_FEATURES: ["res3", "res4", "res5"]
+  ROI_HEADS:
+    NAME: CustomCascadeROIHeads
+    IN_FEATURES: ["p3", "p4", "p5", "p6", "p7"]
+    IOU_THRESHOLDS: [0.6]
+    NMS_THRESH_TEST: 0.7
+  ROI_BOX_CASCADE_HEAD:
+    IOUS: [0.6, 0.7, 0.8]
+  ROI_BOX_HEAD:
+    NAME: "FastRCNNConvFCHead"
+    NUM_FC: 2
+    POOLER_RESOLUTION: 7
+    CLS_AGNOSTIC_BBOX_REG: True
+    MULT_PROPOSAL_SCORE: True
+  CENTERNET:
+    REG_WEIGHT: 1.
+    NOT_NORM_REG: True
+    ONLY_PROPOSAL: True
+    WITH_AGN_HM: True
+    INFERENCE_TH: 0.0001
+    ACTIVATION_TH: 0.5
+    MIN_COMPONENT_SIZE: 1
+    BOX_L1_WEIGHT: 1.0
+    BOX_GIOU_WEIGHT: 1.0
+    CLS_LOSS_WEIGHT: 1.0
+
+    USE_CONTAINMENT_LOSS: False
+    USE_SPREAD_LOSS: False
+    PROJECTION_TYPE: 'standard' #'standard', 'deconcombined', 'deconvolution', 'bilinear', {'cross_scale_attention', 'attention_fusion'}, {'multiscale_fusion', 'many_to_one', 'fused'}
+    GT_MODE: 'split' #'split', 'resize'
+    PROPOSAL_SIZE: 1
+    SCALE_LOSS_WEIGHTS: [0.9, 0.8, 0.7, 0.6, 0.1] 
+    SALIENCY_LOSS: False
+    CLASSIFICATION_LOSS: "focal"
+    CLASSIFICATION_LOSS_WEIGHT: 1.0
+    INSTANCE_SIM_LOSS_WEIGHT: 1.0
+    RETRIEVAL_LOSS_WEIGHT: 1.0
+    INSTANCE_EMBEDDING_DIM: 64
+
+
+    PRE_NMS_TOPK_TRAIN: 4000
+    POST_NMS_TOPK_TRAIN: 2000
+    PRE_NMS_TOPK_TEST: 1000
+    POST_NMS_TOPK_TEST: 256
+    NMS_TH_TRAIN: 0.9
+    NMS_TH_TEST: 0.9
+    POS_WEIGHT: 0.5
+    NEG_WEIGHT: 0.5
+    IGNORE_HIGH_FP: 0.85
+DATASETS:
+  TRAIN: ("coco_2017_train",)
+  TEST: ("coco_2017_val",)
+SOLVER:
+  IMS_PER_BATCH: 32
+  BASE_LR: 0.001
+  MAX_ITER: 180000
+  STEPS: (120000, 160000)
+  CHECKPOINT_PERIOD: 10000
+  WARMUP_ITERS: 2000
+  WARMUP_FACTOR: 0.005
+  CLIP_GRADIENTS:
+    ENABLED: True
+INPUT:
+  MIN_SIZE_TRAIN: (640, 672, 704, 736, 768, 800)
+OUTPUT_DIR: "./output/CenterNet2/auto"
+# DEBUG: true
+

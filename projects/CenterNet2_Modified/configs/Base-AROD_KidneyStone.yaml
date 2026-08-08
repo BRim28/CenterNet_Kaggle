@@ -15,6 +15,7 @@ MODEL:
     IN_FEATURES: ["p3", "p4", "p5", "p6", "p7"]
     IOU_THRESHOLDS: [0.6]
     NMS_THRESH_TEST: 0.7
+    NUM_CLASSES: 1
   ROI_BOX_CASCADE_HEAD:
     IOUS: [0.6, 0.7, 0.8]
   ROI_BOX_HEAD:
@@ -27,18 +28,29 @@ MODEL:
     REG_WEIGHT: 1.
     NOT_NORM_REG: True
     NUM_CLASSES: 1
-    ONLY_PROPOSAL: False
-    WITH_AGN_HM: False
+    ONLY_PROPOSAL: True
+    WITH_AGN_HM: True
     INFERENCE_TH: 0.0001
     ACTIVATION_TH: 0.5
     MIN_COMPONENT_SIZE: 1
     BOX_L1_WEIGHT: 1.0
     BOX_GIOU_WEIGHT: 1.0
     CLS_LOSS_WEIGHT: 1.0
+
     USE_CONTAINMENT_LOSS: False
     USE_SPREAD_LOSS: False
-    PROJECTION_TYPE: 'standard' #'standard', 'dynamic', 'dynamic_gic', {'cross_scale_attention', 'attention_fusion'}, {'multiscale_fusion', 'many_to_one', 'fused'}
+    PROJECTION_TYPE: 'standard' #'standard', 'deconcombined', 'deconvolution', 'bilinear', {'cross_scale_attention', 'attention_fusion'}, {'multiscale_fusion', 'many_to_one', 'fused'}
     GT_MODE: 'split' #'split', 'resize'
+    PROPOSAL_SIZE: 1
+    SCALE_LOSS_WEIGHTS: [0.9, 0.8, 0.7, 0.6, 0.1] 
+    SALIENCY_LOSS: False
+    CLASSIFICATION_LOSS: "focal"
+    CLASSIFICATION_LOSS_WEIGHT: 1.0
+    INSTANCE_SIM_LOSS_WEIGHT: 1.0
+    RETRIEVAL_LOSS_WEIGHT: 1.0
+    INSTANCE_EMBEDDING_DIM: 64
+
+
     PRE_NMS_TOPK_TRAIN: 4000
     POST_NMS_TOPK_TRAIN: 2000
     PRE_NMS_TOPK_TEST: 1000
@@ -53,16 +65,17 @@ DATASETS:
   TEST: ("KidneyStone_val",)
 SOLVER:
   IMS_PER_BATCH: 16
-  BASE_LR: 0.02
-  STEPS: (60000, 80000)
-  MAX_ITER: 2000
-  CHECKPOINT_PERIOD: 1000
-  WARMUP_ITERS: 100
-  WARMUP_FACTOR: 0.025
+  BASE_LR: 0.001
+  STEPS: (15000, 18000)
+  MAX_ITER: 10000
+  CHECKPOINT_PERIOD: 2000
+  WARMUP_ITERS: 1000
+  WARMUP_FACTOR: 0.001
   CLIP_GRADIENTS:
     ENABLED: True
 INPUT:
   MIN_SIZE_TRAIN: (640, 672, 704, 736, 768, 800)
 OUTPUT_DIR: "./output/CenterNet2/auto"
+# OUTPUT_DIR: "./output/CenterNet2/00_BCE_proposal_only"
 DEBUG: true
 

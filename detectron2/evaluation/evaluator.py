@@ -136,7 +136,8 @@ def inference_on_dataset(model, data_loader, evaluator):
     with ExitStack() as stack:
         if isinstance(model, nn.Module):
             stack.enter_context(inference_context(model))
-        stack.enter_context(torch.no_grad())
+        # FIXME: Temporarily disabled to obtain gradients during model inference.
+        # stack.enter_context(torch.no_grad())
 
         for idx, inputs in enumerate(data_loader):
             if idx == num_warmup:

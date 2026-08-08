@@ -121,7 +121,7 @@ def group_predictions_by_image(predictions):
     grouped = defaultdict(list)
     if predictions and isinstance(predictions[0], dict) and "image_id" in predictions[0]:
         for pred in predictions:
-            grouped[int(pred["image_id"])].append(pred)
+            grouped[pred["image_id"]].append(pred)
         return grouped
 
     # Fallback for Detectron2 instances_predictions.pth structure.
@@ -346,7 +346,7 @@ def export_eval_artifacts(cfg, dataset_name, output_folder, excel_name="eval_res
         ann_ids = ann_ids_for_image(coco, img_id)
         anns = load_anns_for_image(coco, ann_ids)
 
-        pred_records = grouped_predictions.get(int(img_id), [])
+        pred_records = grouped_predictions.get(img_id, [])
         pred_boxes = []
         pred_confs = []
         for pred in pred_records:

@@ -137,135 +137,6 @@ class GeneralizedRCNN(nn.Module):
             storage.put_image(vis_name, vis_img)
             break  # only visualize one image in a batch
 
-    def _save_debug_batch(self, batched_inputs, proposals, proposal_losses):
-        if not self.run_debug:
-            return
-        if not comm.is_main_process():
-            return
-
-        debug_dir = os.path.join(self.output_dir, "debug")
-        os.makedirs(debug_dir, exist_ok=True)
-
-        storage = get_event_storage()
-        try:
-            iter_idx = int(storage.iter)
-        except Exception:
-            iter_idx = -1
-
-        metrics_caption = []
-        for name, value in proposal_losses.items():
-            if torch.is_tensor(value):
-                val = float(value.detach().cpu().item())
-            else:
-                val = float(value)
-            metrics_caption.append(f"{name}={val:.4f}")
-        metrics_caption = " | ".join(metrics_caption) if metrics_caption else "no_losses"
-
-        max_props_to_draw = 30
-        for img_idx, (inp, prop) in enumerate(zip(batched_inputs, proposals)):
-            file_name = inp.get("file_name", "")
-            file_stem = os.path.splitext(os.path.basename(file_name))[0] if file_name else "unknown"
-            file_stem = "".join(c if (c.isalnum() or c in ("-", "_")) else "_" for c in file_stem)
-            file_stem = file_stem[:80] if file_stem else "unknown"
-
-            img = inp["image"]
-            img = convert_image_to_rgb(img.permute(1, 2, 0), self.input_format)
-            if img.dtype != np.uint8:
-                img = np.clip(img, 0, 255).astype(np.uint8)
-            vis_img = img.copy()
-
-            gt_inst = inp.get("instances", None)
-            if gt_inst is not None and gt_inst.has("gt_boxes"):
-                gt_boxes = gt_inst.gt_boxes.tensor.detach().cpu().numpy().astype(np.int32)
-                gt_classes = (
-                    gt_inst.gt_classes.detach().cpu().tolist()
-                    if gt_inst.has("gt_classes")
-                    else [None] * len(gt_boxes)
-                )
-                for box, cls_id in zip(gt_boxes, gt_classes):
-                    x1, y1, x2, y2 = box.tolist()
-                    cv2.rectangle(vis_img, (x1, y1), (x2, y2), (0, 255, 0), 2)
-                    gt_text = "gt" if cls_id is None else f"gt:{int(cls_id)}"
-                    cv2.putText(
-                        vis_img,
-                        gt_text,
-                        (x1, max(y1 - 4, 12)),
-                        cv2.FONT_HERSHEY_SIMPLEX,
-                        0.45,
-                        (0, 255, 0),
-                        1,
-                        cv2.LINE_AA,
-                    )
-
-            prop_boxes = prop.proposal_boxes.tensor.detach().cpu().numpy().astype(np.int32)
-            if prop.has("pred_classes"):
-                pred_classes = prop.pred_classes.detach().cpu().tolist()
-            else:
-                pred_classes = [None] * len(prop_boxes)
-
-            if prop.has("objectness_logits"):
-                scores = prop.objectness_logits.detach().cpu().sigmoid().numpy().tolist()
-            elif prop.has("scores"):
-                scores = prop.scores.detach().cpu().numpy().tolist()
-            else:
-                scores = [0.0] * len(prop_boxes)
-
-            draw_count = min(len(prop_boxes), max_props_to_draw)
-            for box, score, cls_id in zip(prop_boxes[:draw_count], scores[:draw_count], pred_classes[:draw_count]):
-                x1, y1, x2, y2 = box.tolist()
-                cv2.rectangle(vis_img, (x1, y1), (x2, y2), (255, 128, 0), 1)
-                pred_cls_txt = "proposal" if cls_id is None else f"pred:{int(cls_id)}"
-                pred_text = f"{pred_cls_txt} {score:.2f}"
-                cv2.putText(
-                    vis_img,
-                    pred_text,
-                    (x1, min(y2 + 12, vis_img.shape[0] - 4)),
-                    cv2.FONT_HERSHEY_SIMPLEX,
-                    0.4,
-                    (255, 128, 0),
-                    1,
-                    cv2.LINE_AA,
-                )
-
-            gt_count = int(len(gt_inst.gt_boxes)) if gt_inst is not None and gt_inst.has("gt_boxes") else 0
-            avg_score = float(np.mean(scores[:draw_count])) if draw_count > 0 else 0.0
-            caption = (
-                f"iter={iter_idx} batch={self._debug_batch_counter} img={img_idx} "
-                f"gt={gt_count} props={len(prop_boxes)} topk={draw_count} avg_obj={avg_score:.3f}"
-            )
-            caption2 = (f"file={file_stem} | {metrics_caption}" if file_stem else metrics_caption)[:220]
-
-            top_pad = 42
-            vis_img = cv2.copyMakeBorder(
-                vis_img, top_pad, 0, 0, 0, cv2.BORDER_CONSTANT, value=(0, 0, 0)
-            )
-            cv2.putText(
-                vis_img,
-                caption,
-                (8, 16),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.45,
-                (255, 255, 255),
-                1,
-                cv2.LINE_AA,
-            )
-            cv2.putText(
-                vis_img,
-                caption2,
-                (8, 34),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                0.45,
-                (255, 255, 255),
-                1,
-                cv2.LINE_AA,
-            )
-
-            out_name = (
-                f"iter_{iter_idx:07d}_batch_{self._debug_batch_counter:07d}_img_{img_idx:02d}_{file_stem}.jpg"
-            )
-            cv2.imwrite(os.path.join(debug_dir, out_name), cv2.cvtColor(vis_img, cv2.COLOR_RGB2BGR))
-
-        self._debug_batch_counter += 1
 
     def forward(self, batched_inputs: Tuple[Dict[str, torch.Tensor]]):
         """
@@ -316,9 +187,6 @@ class GeneralizedRCNN(nn.Module):
             proposals = [x["proposals"].to(self.device) for x in batched_inputs]
             proposal_losses = {}
 
-        if self.run_debug and gt_instances is not None:
-            # self._save_debug_batch(batched_inputs, proposals, proposal_losses)
-            pass
 
         # _, detector_losses = self.roi_heads(images, features, proposals, gt_instances)
         # if self.vis_period > 0:
@@ -360,13 +228,13 @@ class GeneralizedRCNN(nn.Module):
             Otherwise, a list[Instances] containing raw network outputs.
         """
         assert not self.training
-
+        gt_instances = [x["instances"].to(self.device) for x in batched_inputs]
         images = self.preprocess_image(batched_inputs)
         features = self.backbone(images.tensor)
 
         if detected_instances is None:
             if self.proposal_generator is not None:
-                proposals, _ = self.proposal_generator(images, features, None)
+                proposals, _ = self.proposal_generator(images, features, gt_instances)
             else:
                 assert "proposals" in batched_inputs[0]
                 proposals = [x["proposals"].to(self.device) for x in batched_inputs]
